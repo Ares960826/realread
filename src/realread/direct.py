@@ -13,6 +13,7 @@ import random
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
@@ -129,7 +130,8 @@ def _pdf_found(data: bytes, url: str, head: _Head | None) -> Found | None:
     return Found("pdf", text, url, meta.get("citation_title") or pdf_title.strip(), data, meta)
 
 
-async def _read_url(url: str) -> Found | None:
+async def _read_url(url: str, count: Callable[[str], None]) -> Found | None:
+    count(url)  # one request to that site (its PDF link belongs to the same paper)
     status, data, final, retry = await asyncio.to_thread(_get, url)
     if status == 429:
         raise RateLimited(retry)
@@ -158,12 +160,16 @@ async def _read_url(url: str) -> Found | None:
     return None
 
 
-async def read(item_id: str, source: str) -> Found | None:
-    """The full text by plain HTTP, or None if the browser route should look at this paper."""
+async def read(item_id: str, source: str, count: Callable[[str], None] = lambda url: None) -> Found | None:
+    """The full text by plain HTTP, or None if the browser route should look at this paper.
+
+    `count(url)` is called before a site is actually asked. Asking OpenAlex is not a request to the
+    publisher, so a subscription paper without a free copy costs the publisher nothing here.
+    """
     if is_open_source(source):
-        return await _read_url(source)
+        return await _read_url(source, count)
     if library.is_doi(item_id) and (copy := await asyncio.to_thread(published_copy, item_id)):
-        found = await _read_url(copy)
+        found = await _read_url(copy, count)
         if found:
             found.via_openalex = True
         return found

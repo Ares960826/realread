@@ -17,6 +17,36 @@ MIN_FULLTEXT_CHARS = 5000
 # Below this, HTML is double-checked against the PDF.
 LONG_FULLTEXT_CHARS = 15000
 
+# Section groups of a research article's body, as words in its headings.
+_SECTION_GROUPS = {
+    "introduction": r"^(introduction|background)\b",
+    "methods": r"\b(methods?|methodology|materials|experiments?|experimental|theory)\b",
+    "results": r"\b(results?|evaluation)\b",
+    "discussion": r"\bdiscussions?\b",
+    "conclusion": r"\b(conclusions?|concluding)\b",
+}
+_HEADING = re.compile(r"^\s*(?:#{1,6}\s*|\*\*)\s*(?:[0-9IVX]+(?:\.[0-9]+)*\.?\s+)?(.+?)\s*(?:\*\*)?\s*$",
+                      re.MULTILINE)
+MIN_SECTION_GROUPS = 3
+# A structured abstract has the same headings (Background, Methods, Results, Conclusions) in a
+# couple of thousand characters; an article body spreads them much further apart.
+MIN_SECTION_SPAN_CHARS = 4000
+
+
+def body_sections(text: str) -> list[str]:
+    """Which section groups of an article body appear as headings in `text`, if spread like a body."""
+    found: dict[str, int] = {}
+    for m in _HEADING.finditer(text):
+        heading = m.group(1).strip().rstrip(":").lower()
+        if len(heading) > 80:
+            continue
+        for group, pattern in _SECTION_GROUPS.items():
+            if re.search(pattern, heading):
+                found.setdefault(group, m.start())
+    if found and max(found.values()) - min(found.values()) < MIN_SECTION_SPAN_CHARS:
+        return []
+    return list(found)
+
 
 def to_markdown(html: str, url: str) -> str:
     text = trafilatura.extract(

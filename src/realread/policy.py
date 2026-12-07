@@ -9,6 +9,10 @@ Mechanisms:
   * a longer pause after every BURST_EVERY articles from the same publisher
   * rolling hourly / daily caps per publisher (no built-in cap across all publishers; a config
     file may set one)
+  * a site that publishes its own rules for automated access (SITE_RULES) gets exactly those
+    instead of the defaults above
+  * claim() checks and records a request in one step under the lock, so processes of several
+    sessions or agent clients never open the same publisher at once
   * a daily cap per journal issue (no downloading whole issues)
   * a bot check the user answers: that publisher is slowed down. Checks recurring soon after
     being answered, or left unanswered, or HTTP 429, put it into a growing cool-down.
@@ -41,6 +45,28 @@ class Limits:
 
 HARD_LIMITS = Limits()
 
+
+@dataclass(frozen=True)
+class SiteRule:
+    """A site's own published rules for automated access. 0: the site sets no such cap."""
+    min_interval_s: float
+    per_host_hour: int = 0
+    per_host_day: int = 0
+    burst_pause: bool = False
+    source: str = ""
+
+
+# Where a site publishes its rules, RealRead follows them, no looser and no stricter (user decision 2026-11-02).
+SITE_RULES = {
+    "arxiv.org": SiteRule(15.0, source="https://arxiv.org/robots.txt: Crawl-delay 15; no hourly or daily cap "
+                                       "(checked 2026-11-02)"),
+}
+
+
+def _stricter_cap(rule: int, config: int) -> int:
+    """0 means no cap."""
+    return min(c for c in (rule, config) if c) if (rule or config) else 0
+
 JITTER = (1.0, 1.5)  # multiplier on the interval
 BURST_EVERY = 8  # articles from one publisher before a longer pause
 BURST_PAUSE_S = (120.0, 300.0)
@@ -54,7 +80,10 @@ COOLDOWN_MAX_S = 24 * 3600.0  # HTTP 429: the site said it is overloaded by us
 # ceiling only stops a sign-in that keeps failing from running all day.
 AUTO_SIGN_IN_SPACING_S = 600.0
 AUTO_SIGN_INS_PER_DAY = 48
-RENEWAL_FRESH_S = 3600.0  # after a renewal the session is fresh: a closed article means no licence
+# After a renewal the session is taken as fresh, so a closed article means no licence, but only until the next
+# re-sign-in may run: a session can end within the hour (IEEE, 2026-11-02), and a closed article after that
+# is checked by signing in again rather than called unlicensed.
+RENEWAL_FRESH_S = AUTO_SIGN_IN_SPACING_S
 HOUR, DAY = 3600.0, 86400.0
 
 _CONFIG_FIELDS = {
@@ -109,12 +138,14 @@ class QuotaExhausted(Exception):
 class Plan:
     ready_at: float
     reason: str  # interval | burst_pause | hourly_cap | cooldown | slowdown | ""
+    claimed: bool = False  # claim(): the request was recorded and may go now
 
 
 class Guard:
     def __init__(self, cfg: Config, limits: Limits | None = None, clock: Callable[[], float] = time.time):
         self.cfg = cfg
         self.limits = limits or effective_limits(cfg)[0]
+        self._site_rules = limits is None  # explicit limits (tests) apply to every site
         self.clock = clock
         cfg.library.mkdir(parents=True, exist_ok=True)
         self._state_file = cfg.library / ".realread-state.json"
@@ -151,6 +182,45 @@ class Guard:
         today = date.fromtimestamp(now).isoformat()
         state["issues"] = {today: state.get("issues", {}).get(today, {})}
 
+    def host_limits(self, host: str) -> SiteRule:
+        """The limits for one site: its own published rules if it has them, else the defaults."""
+        lim = self.limits
+        rule = SITE_RULES.get(host_key(host)) if self._site_rules else None
+        if rule is None:
+            return SiteRule(lim.min_interval_s, lim.per_host_hour, lim.per_host_day, True)
+        cfg = self.cfg  # a stricter value the user set in the config still applies
+        return SiteRule(max(rule.min_interval_s, cfg.min_interval_s or 0),
+                        _stricter_cap(rule.per_host_hour, cfg.max_per_host_hour),
+                        _stricter_cap(rule.per_host_day, cfg.max_per_host_day), rule.burst_pause, rule.source)
+
+    def _plan(self, state: dict, host: str, now: float) -> Plan:
+        h = self._host(state, host)
+        lim = self.host_limits(host)
+        if self.limits.total_day and len(state["total"]) >= self.limits.total_day:
+            raise QuotaExhausted("all publishers", min(state["total"]) + DAY)
+        if lim.per_host_day and len(h["times"]) >= lim.per_host_day:
+            raise QuotaExhausted(host_key(host), min(h["times"]) + DAY)
+        candidates = [(h["next_at"], h.get("next_reason", "interval")), (h["cooldown_until"], "cooldown")]
+        last_hour = [t for t in h["times"] if now - t < HOUR]
+        if lim.per_host_hour and len(last_hour) >= lim.per_host_hour:
+            candidates.append((min(last_hour) + HOUR, "hourly_cap"))
+        ready_at, reason = max(candidates)
+        return Plan(ready_at, reason if ready_at > now else "")
+
+    def _record(self, state: dict, host: str, now: float) -> None:
+        h = self._host(state, host)
+        lim = self.host_limits(host)
+        h["times"].append(now)
+        state["total"].append(now)
+        interval = lim.min_interval_s * (SLOWDOWN_FACTOR if now < h["slow_until"] else 1.0)
+        h["next_at"] = now + interval * random.uniform(*JITTER)
+        h["next_reason"] = "slowdown" if now < h["slow_until"] else "interval"
+        h["streak"] += 1
+        if lim.burst_pause and h["streak"] >= BURST_EVERY:
+            h["streak"] = 0
+            h["next_at"] += random.uniform(*BURST_PAUSE_S)
+            h["next_reason"] = "burst_pause"
+
     # -- public API ----------------------------------------------------------------
     def plan(self, host: str) -> Plan:
         """When may the next article from `host` be opened? Raises QuotaExhausted."""
@@ -158,35 +228,31 @@ class Guard:
             state = self._load()
             now = self.clock()
             self._prune(state, now)
-            h = self._host(state, host)
-            lim = self.limits
-            if lim.total_day and len(state["total"]) >= lim.total_day:
-                raise QuotaExhausted("all publishers", min(state["total"]) + DAY)
-            if len(h["times"]) >= lim.per_host_day:
-                raise QuotaExhausted(host_key(host), min(h["times"]) + DAY)
-            candidates = [(h["next_at"], h.get("next_reason", "interval")), (h["cooldown_until"], "cooldown")]
-            last_hour = [t for t in h["times"] if now - t < HOUR]
-            if len(last_hour) >= lim.per_host_hour:
-                candidates.append((min(last_hour) + HOUR, "hourly_cap"))
-            ready_at, reason = max(candidates)
-            return Plan(ready_at, reason if ready_at > now else "")
+            return self._plan(state, host, now)
+
+    def claim(self, host: str) -> Plan:
+        """Record a request to `host` if one may go now, in one step under the lock (`claimed`).
+
+        Otherwise nothing is recorded and the plan says when to try again. Between plan() and
+        record_request() another process could take the same turn; here it cannot.
+        """
+        with self._lock:
+            state = self._load()
+            now = self.clock()
+            self._prune(state, now)
+            plan = self._plan(state, host, now)
+            if plan.ready_at > now:
+                return plan
+            self._record(state, host, now)
+            self._save(state)
+            return Plan(now, "", claimed=True)
 
     def record_request(self, host: str) -> None:
         with self._lock:
             state = self._load()
             now = self.clock()
             self._prune(state, now)
-            h = self._host(state, host)
-            h["times"].append(now)
-            state["total"].append(now)
-            interval = self.limits.min_interval_s * (SLOWDOWN_FACTOR if now < h["slow_until"] else 1.0)
-            h["next_at"] = now + interval * random.uniform(*JITTER)
-            h["next_reason"] = "slowdown" if now < h["slow_until"] else "interval"
-            h["streak"] += 1
-            if h["streak"] >= BURST_EVERY:
-                h["streak"] = 0
-                h["next_at"] += random.uniform(*BURST_PAUSE_S)
-                h["next_reason"] = "burst_pause"
+            self._record(state, host, now)
             self._save(state)
 
     def record_block(self, host: str, kind: str, retry_after_s: float = 0.0) -> float:
@@ -289,6 +355,7 @@ class Guard:
             }
         return {
             "limits": asdict(lim),
+            "site_rules": {k: asdict(self.host_limits(k)) for k in SITE_RULES} if self._site_rules else {},
             "total_last_24h": len(state["total"]),
             "remaining_today": max(0, lim.total_day - len(state["total"])) if lim.total_day else None,
             "hosts": hosts,

@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.client
 import json
 import random
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -32,12 +34,14 @@ from datetime import UTC, datetime
 from playwright.async_api import BrowserContext, Page
 from playwright.async_api import Error as PlaywrightError
 
-from . import config, detect, direct, library, notify, signin, sso
+from . import browser, config, detect, direct, library, notify, signin, sso
 from .config import Config
 from .extract import (
     LONG_FULLTEXT_CHARS,
     MIN_FULLTEXT_CHARS,
+    MIN_SECTION_GROUPS,
     PdfBotCheck,
+    body_sections,
     citation_meta,
     extract_html,
     fetch_pdf,
@@ -49,17 +53,22 @@ from .i18n import t
 from .library import Meta
 from .policy import Guard, QuotaExhausted, host_key
 from .proxy import not_configured_page, proxy_host, rewrite
-from .sites import site_key
+from .sites import full_text_page, site_key
 
 DWELL_S = (4.0, 9.0)  # time on the article page before extracting
-PDF_DELAY_S = (2.0, 5.0)  # pause between page and PDF request
+PDF_DELAY_S = (2.0, 5.0)  # pause between a page and the next request for the same article (PDF, full-text page)
 AUTO_CLEAR_S = 20  # JS challenges often clear by themselves
+SETTLE_BACK_S = 9  # after an automatic sign-in, how long the way back to the article may take
 POLL_S = 3.0
 MAX_HOLD_S = 600  # longer cool-downs defer that publisher's items instead of holding the batch
 AUTO_SIGN_IN_S = 90  # how long an automatic institutional re-sign-in may take (IOP's chain takes over 25 s)
 BUTTON_AFTER_LINK_S = 20  # after a direct link, how long the chain may pass through the article before clicking
 REMIND_EVERY_S = 300  # how often a waiting tab reminds the user and reports where it stands
 RELOAD_AFTER_S = 5  # a page that failed to load gets one more try after this pause
+TAB_CLOSE_S = 10  # a tab that will not close stays open; it must not hold up the batch
+ITEM_STUCK_S = 600  # a paper not waiting for the user takes minutes at most; beyond this something hangs
+CANCEL_GRACE_S = 30  # how long a cancelled batch lets the current paper finish
+STOP_TASK_S = 5  # how long a stopped fetch gets to clean up
 
 Emit = Callable[..., None]
 
@@ -69,15 +78,28 @@ class Control:
     cancelled: bool = False
     # Publishers the library proxy is not set up for; opened directly for the rest of the batch.
     direct_hosts: set[str] = field(default_factory=set)
-    # Publishers whose institutional session was renewed in this batch: a closed article there is
-    # closed because it is not licensed, not because the session ended.
-    renewed_hosts: set[str] = field(default_factory=set)
     # Publishers that answered with a maintenance / outage page; their remaining items wait.
     down_hosts: set[str] = field(default_factory=set)
     # Publishers whose sign-in page said it does not know the user's institution.
     rejected_hosts: set[str] = field(default_factory=set)
     # Tabs waiting for the user, oldest first; the first one is the tab the user is shown.
     waiting: list[Page] = field(default_factory=list)
+    # Set for a batch that takes more papers while it runs (one queue shared by several agents).
+    open_ended: bool = False
+    incoming: deque[tuple[list[str], bool]] = field(default_factory=deque)  # (ids, refresh) to add
+    dropped: set[str] = field(default_factory=set)  # ids nobody wants any more
+    where: dict[str, str] = field(default_factory=dict)  # queued or open papers -> their publisher
+    plans: dict[str, tuple[float, str]] = field(default_factory=dict)  # publisher -> (next opening, why then)
+    prepaid: set[str] = field(default_factory=set)  # papers whose first request run_batch already claimed
+    reading: str = ""  # the paper open right now; papers ready by their publisher's spacing wait for it
+
+
+def _count_request(guard: Guard, control: Control, item_id: str, host: str) -> None:
+    """Record the request, unless run_batch already did when it claimed this paper's turn."""
+    if item_id in control.prepaid:
+        control.prepaid.discard(item_id)
+    else:
+        guard.record_request(host)
 
 
 def _now() -> str:
@@ -106,7 +128,7 @@ def resolve_url(item_id: str) -> str | None:
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, http.client.HTTPException):
             pass
     return f"https://doi.org/{item_id}"
 
@@ -171,16 +193,21 @@ async def _wait_for_user(page: Page, kind: str, host: str, cfg: Config, emit: Em
 
     page.on("framenavigated", on_nav)
     control.waiting.append(page)
-    try:
-        if control.waiting[0] is page:  # do not pull the user away from a check they are working on
-            await page.bring_to_front()
-    except Exception:
-        pass
+    # The desktop notification calls the user; the tab is selected only once they are in Chrome, since
+    # selecting it earlier would take their focus (user decision 2026-11-02).
+    in_chrome = False
     try:
         started = time.monotonic()
         end = started + cfg.max_wait_for_user_s
         next_remind = started + REMIND_EVERY_S
         while time.monotonic() < end:
+            try:
+                now_in_chrome = await asyncio.to_thread(browser.chrome_in_front, cfg)
+                if now_in_chrome and not in_chrome and control.waiting[0] is page:
+                    await page.bring_to_front()  # the user just came to Chrome: show them what needs them
+                in_chrome = now_in_chrome
+            except Exception:
+                pass
             if not await _sleep(POLL_S, control) or page.is_closed():
                 return False
             try:
@@ -205,9 +232,10 @@ async def _wait_for_user(page: Page, kind: str, host: str, cfg: Config, emit: Em
     finally:
         page.remove_listener("framenavigated", on_nav)
         control.waiting.remove(page)
-        if control.waiting:
+        if control.waiting:  # the next check, if the user is in Chrome already (just done with this one)
             try:
-                await control.waiting[0].bring_to_front()
+                if await asyncio.to_thread(browser.chrome_in_front, cfg):
+                    await control.waiting[0].bring_to_front()
             except Exception:
                 pass
 
@@ -367,14 +395,30 @@ async def _extract(page: Page, context: BrowserContext, control: Control) -> tup
             if len(pdf_text) >= MIN_FULLTEXT_CHARS and len(pdf_text) > 1.2 * len(html_text):
                 cmeta["_pdf_url"] = url
                 return "ok", "pdf", pdf_text, data, cmeta
+            if html_text and len(pdf_text) >= MIN_FULLTEXT_CHARS:
+                cmeta["_evidence"] = f"the article's PDF ({len(pdf_text)} chars) is not longer than this HTML text"
             blocked = ""  # a real PDF came back, just not a better one
             break
     if blocked:  # the PDF exists but a bot check stands in front of it: not a missing licence
         cmeta["_pdf_url"] = blocked
         return "pdf_bot", "", html_text, None, cmeta
-    if html_text:
-        return "partial", "html", html_text, None, cmeta
-    return "none", "", "", None, cmeta
+    return _judge_html(html_text, cmeta)
+
+
+def _judge_html(html_text: str, cmeta: dict) -> tuple[str, str, str, bytes | None, dict]:
+    """Short HTML text is the full article when the PDF is no longer, or when it has the body's sections."""
+    if not html_text:
+        return "none", "", "", None, cmeta
+    if "_evidence" in cmeta:
+        return "ok", "html", html_text, None, cmeta
+    sections = body_sections(html_text)
+    if len(sections) >= MIN_SECTION_GROUPS:
+        cmeta["_evidence"] = "body sections found: " + ", ".join(sections)
+        return "ok", "html", html_text, None, cmeta
+    cmeta["_missing"] = (f"{len(html_text)} chars of HTML, no PDF to compare, and the body sections are not all "
+                         f"there (found: {', '.join(sections) or 'none'}; looked for introduction, methods, results, "
+                         "discussion, conclusion)")
+    return "partial", "html", html_text, None, cmeta
 
 
 async def _clear_pdf_check(page: Page, context: BrowserContext, cfg: Config, guard: Guard, host: str, emit: Emit,
@@ -432,9 +476,11 @@ async def _clear_pdf_check(page: Page, context: BrowserContext, cfg: Config, gua
         if len(pdf_text) >= MIN_FULLTEXT_CHARS and len(pdf_text) > 1.2 * len(html_text):
             cmeta["_pdf_url"] = pdf_url
             return "ok", "pdf", pdf_text, data, cmeta
+        if html_text and len(pdf_text) >= MIN_FULLTEXT_CHARS:
+            cmeta["_evidence"] = f"the article's PDF ({len(pdf_text)} chars) is not longer than this HTML text"
     await _goto(page, article_url)  # back to the article for the sign-in check; not needed after a PDF
     cmeta.pop("_pdf_url", None)
-    return ("partial", "html", html_text, None, cmeta) if html_text else ("none", "", "", None, cmeta)
+    return _judge_html(html_text, cmeta)
 
 
 async def _extract_clearing_pdf(page: Page, context: BrowserContext, cfg: Config, guard: Guard, host: str,
@@ -468,12 +514,40 @@ def _pdf_check_pending(meta: Meta, page: Page) -> Meta:
     return meta
 
 
+_PATH_DOI = re.compile(r"/(10\.\d{4,9}/.+?)(?:\.(?:full|short|pdf))?/?$", re.I)
+
+
+def _url_doi(u: str) -> str:
+    """The DOI an article address names, in its path or in a `doi` query parameter (not inside other parameters)."""
+    parsed = urllib.parse.urlparse(u)
+    query = {k.lower(): v for k, v in urllib.parse.parse_qsl(parsed.query)}
+    if query.get("doi", "").startswith("10."):
+        return query["doi"].lower()
+    m = _PATH_DOI.search(urllib.parse.unquote(parsed.path))
+    return m.group(1).lower() if m else ""
+
+
 def same_article(url: str, other: str) -> bool:
     """Same article, also across a publisher's redirects (linkinghub /retrieve/pii/X -> /science/article/pii/X,
-    Atypon /doi/X -> /doi/full/X): the last path segment names the article."""
+    Atypon /doi/X -> /doi/full/X): the last path segment names the article, or its `uri` query where a script
+    serves every article (Optica /ao/abstract.cfm?uri=X -> /ao/fulltext.cfm?uri=X), or the DOI both name
+    (SPIE /redirect/proceedings/proceeding?doi=X -> /conference-proceedings-of-spie/.../X.full, 2026-12-06)."""
+    if (doi := _url_doi(url)) and doi == _url_doi(other):
+        return True
+
     def last(u: str) -> str:
-        return urllib.parse.unquote(urllib.parse.urlparse(u).path).rstrip("/").rsplit("/", 1)[-1].lower()
+        parsed = urllib.parse.urlparse(u)
+        query = {k.lower(): v for k, v in urllib.parse.parse_qsl(parsed.query)}
+        if query.get("uri"):
+            return "uri=" + query["uri"].lower()
+        return urllib.parse.unquote(parsed.path).rstrip("/").rsplit("/", 1)[-1].lower()
     return bool(last(url)) and last(url) == last(other)
+
+
+async def _open_full_text_page(page: Page, control: Control) -> None:
+    """Where a publisher keeps the full text on a page of its own (Optica), go there as a reader would."""
+    if (url := full_text_page(page.url)) and await _sleep(random.uniform(*PDF_DELAY_S), control):
+        await _goto(page, url)
 
 
 async def _down(page: Page, resp) -> bool:
@@ -520,17 +594,25 @@ def _still_blocked(meta: Meta, page: Page, kind: str, host: str) -> Meta:
     return meta
 
 
-async def _new_page(context: BrowserContext, control: Control) -> Page:
-    """A new tab; in the background while the user is working on a check in another tab."""
-    if control.waiting and context.browser:
+async def _new_page(context: BrowserContext) -> Page:
+    """A new tab in the background, so reading a paper never takes the user's focus.
+
+    A foreground tab makes Chrome the active app on macOS, pulling the user out of whatever they are
+    typing into, once per paper. A background tab still loads and renders normally (checked
+    2026-11-02: visible, animation frames running). Only a page that needs the user comes to the front.
+    """
+    if context.browser and context.pages:  # an open tab tells which Chrome profile (browser context) to use
         try:
+            probe = await context.new_cdp_session(context.pages[0])
+            info = (await probe.send("Target.getTargetInfo"))["targetInfo"]
+            await probe.detach()
             opened = asyncio.get_running_loop().create_future()
             context.once("page", lambda p: opened.done() or opened.set_result(p))
             session = await context.browser.new_browser_cdp_session()
-            await session.send("Target.createTarget", {"url": "about:blank", "background": True})
-            page = await asyncio.wait_for(opened, 3)
+            await session.send("Target.createTarget", {"url": "about:blank", "background": True,
+                                                       "browserContextId": info["browserContextId"]})
             await session.detach()
-            return page
+            return await asyncio.wait_for(opened, 3)
         except Exception:
             pass
     return await context.new_page()
@@ -542,8 +624,8 @@ async def fetch_one(cfg: Config, context: BrowserContext, guard: Guard, item_id:
     host = urllib.parse.urlparse(source).hostname or "unknown"
     if host_key(host) in control.down_hosts:
         return _unavailable(meta, host)
-    guard.record_request(host)
-    page = await _new_page(context, control)
+    _count_request(guard, control, item_id, host)
+    page = await _new_page(context)
     keep_tab = False
     # Evidence for how a site treats RealRead: did this visit pass through a check service?
     visited: list[str] = []
@@ -575,9 +657,10 @@ async def fetch_one(cfg: Config, context: BrowserContext, guard: Guard, item_id:
         except Exception:
             pass
         # Count and report the site this actually reached (a DOI address redirects to the publisher),
-        # but not an institution's sign-in page or the library proxy.
+        # but not an institution's sign-in page, a check service the site sent us through, or the library proxy.
         here = urllib.parse.urlparse(page.url).hostname or ""
-        if here and here != host and target == source and await _classify(page, cfg) != "login":
+        if here and here != host and target == source and not detect.is_check_host(page.url) \
+                and await _classify(page, cfg) != "login":
             if host_key(here) != host_key(host):
                 guard.record_request(here)
             host = here
@@ -616,9 +699,14 @@ async def fetch_one(cfg: Config, context: BrowserContext, guard: Guard, item_id:
                     and not (await citation_meta(page)).get("citation_title"):
                 await _goto(page, target)
                 kind = await _classify(page, cfg)
+        if detect.is_check_host(page.url):  # the tab is still at the check service the site sent us to
+            keep_tab = True
+            return _still_blocked(meta, page, "bot", host)
         if detect.is_home_page(page.url) and not detect.is_home_page(source):  # never read a home page as the paper
             keep_tab = True
             return _still_blocked(meta, page, "bot", host)
+        if full_text_page(page.url) and not detect.needs_institution_login(await page.inner_text("body")):
+            await _open_full_text_page(page, control)
         await _read_like_a_person(page, control)
 
         result = await _settled_read(page, control, lambda: _extract_clearing_pdf(
@@ -627,6 +715,25 @@ async def fetch_one(cfg: Config, context: BrowserContext, guard: Guard, item_id:
             keep_tab = True
             return _pdf_check_pending(meta, page)
         status, method, text, pdf, cmeta = result
+        if status in ("none", "partial") and await _classify(page, cfg) == "bot":
+            # The site's bot check came up while the article was being read (IOP's Radware, 2026-11-02): that
+            # is a check for the user, not a closed article. Once it is answered the article is read again.
+            if not await _wait_quietly(page_clear, AUTO_CLEAR_S, control):
+                answered = await _wait_for_user(page, "bot", host, cfg, emit, control, page_clear)
+                if not recorded:
+                    _record_check(guard, host, answered, page, control)
+                if not answered:
+                    keep_tab = True
+                    return _still_blocked(meta, page, "bot", host)
+            if not same_article(page.url, source):
+                await _goto(page, target)
+            await _read_like_a_person(page, control)
+            result = await _settled_read(page, control, lambda: _extract_clearing_pdf(
+                page, context, cfg, guard, host, emit, control))
+            if result is None:
+                keep_tab = True
+                return _pdf_check_pending(meta, page)
+            status, method, text, pdf, cmeta = result
         closed_reason = ""
         article_title = await page.title()
         if status in ("none", "partial"):
@@ -659,17 +766,19 @@ async def fetch_one(cfg: Config, context: BrowserContext, guard: Guard, item_id:
             auto = None
             if hk in control.rejected_hosts:
                 closed_reason = "rejected"
-            elif hk in control.renewed_hosts or (guard.renewed_recently(host) and not prompt):
+            elif guard.renewed_recently(host) and not prompt:  # kept apart in time, not for the whole batch
                 closed_reason = "renewed"
             elif prompt or (site_key(host) and not open_access):
                 auto = await _auto_sign_in(page, cfg, guard, host, emit, control, signed_in_strict)
             # auto False: the attempt ran but the article did not open. Back on the article means the
             # institution let the user through without a password; elsewhere it wants the user.
-            renewed = bool(auto) or (auto is False and await back_on_article())
+            # The institution's last redirect back can take a moment: give it that before calling the user
+            # (Wiley, 2026-11-02: the user was notified for a sign-in that finished by itself seconds later).
+            renewed = bool(auto) or (auto is False and (await back_on_article()
+                                                        or await _wait_quietly(back_on_article, SETTLE_BACK_S, control)))
             if auto is not None and hk not in control.rejected_hosts:  # the status line says why otherwise
                 emit("auto_sign_in_done", host=host, ok=renewed)
             if renewed:
-                control.renewed_hosts.add(hk)
                 guard.record_renewal(host)
             elif hk in control.rejected_hosts:
                 closed_reason = "rejected"
@@ -692,12 +801,14 @@ async def fetch_one(cfg: Config, context: BrowserContext, guard: Guard, item_id:
 
                 if await _wait_for_user(page, "login", host, cfg, emit, control, signed_in_or_reopen):
                     renewed = True
+                    guard.record_renewal(host)  # signed in by the user: the session is just as fresh
                 else:
                     keep_tab = True
                     return _still_blocked(meta, page, "login", host)
             elif not closed_reason:
                 closed_reason = "attempts_used_up" if _attempts_used_up(page, cfg, guard, host) else "unchecked"
             if renewed:
+                await _open_full_text_page(page, control)
                 await _read_like_a_person(page, control)
                 result = await _settled_read(page, control, lambda: _extract_clearing_pdf(
                     page, context, cfg, guard, host, emit, control))
@@ -710,8 +821,9 @@ async def fetch_one(cfg: Config, context: BrowserContext, guard: Guard, item_id:
 
         rejected = closed_reason == "rejected"  # the tab shows the sign-in's error page, not the article
         meta.final_url = article_url if rejected else page.url
-        meta.title = (cmeta.get("citation_title")
-                      or detect.clean_title(article_title if rejected else await page.title())).strip()
+        # IEEE's own citation title carries its site name too ("... | IEEE Journals & Magazine").
+        meta.title = detect.clean_title(cmeta.get("citation_title")
+                                        or (article_title if rejected else await page.title()))
         if issue := issue_key(cmeta):
             if not guard.issue_allowed(issue):
                 meta.status = "deferred"
@@ -722,9 +834,12 @@ async def fetch_one(cfg: Config, context: BrowserContext, guard: Guard, item_id:
             meta.status, meta.method, meta.chars = status, method, len(text)
             if "_pdf_url" in cmeta:
                 meta.extra["pdf_url"] = cmeta["_pdf_url"]
+            if "_evidence" in cmeta:
+                meta.extra["full_text_evidence"] = cmeta["_evidence"]
             if status == "partial":
-                meta.message = ("Possibly not the full text: short text and no PDF to compare. It may be only the "
-                                "abstract, or a complete short article. The text is stored; check it before relying on it.")
+                meta.message = (f"Possibly not the full text: {cmeta.get('_missing', 'short text and no PDF to compare')}."
+                                " It may be only the abstract, or a complete short article. The text is stored; "
+                                "check it before relying on it.")
             meta.fetched_at = _now()
             library.save(cfg, meta, text=text, pdf=pdf)
             return meta
@@ -738,14 +853,18 @@ async def fetch_one(cfg: Config, context: BrowserContext, guard: Guard, item_id:
             return meta
         if await _down(page, None):  # e.g. the article went into maintenance during the sign-in
             control.down_hosts.add(host_key(host))
-            control.renewed_hosts.discard(host_key(host))
             return _unavailable(meta, host)
         if closed_reason != "renewed" and (open_access or not (site_key(host) or prompt)):
             meta.status = "not_extracted"
-            meta.message = (f"RealRead found no article text on {host}, and the page does not ask you to sign in, so this "
-                            "is not an access problem as far as RealRead can tell. "
-                            + ("The page says the article is open access. " if open_access else "")
-                            + "It may be readable through another channel.")
+            if open_access:
+                meta.message = (f"RealRead found no article text on {host}, and the page says the article is open "
+                                "access, so this is not an access problem. It may be readable through another channel.")
+            else:
+                # An unknown publisher may say "no access" in words RealRead does not know (Optica, 2026-11-03).
+                meta.message = (f"RealRead found no article text on {host}. It does not know this publisher's pages, so "
+                                "it cannot tell whether this is an access problem: if the page shows a no-access notice, "
+                                "sign in there in the RealRead Chrome window and retry. Otherwise it may be readable "
+                                "through another channel.")
             return meta
         meta.status = "no_access"
         if rejected:
@@ -776,16 +895,25 @@ async def fetch_one(cfg: Config, context: BrowserContext, guard: Guard, item_id:
                     **({"through_check": True} if through_check else {}))
         if not keep_tab:
             try:
-                await page.close()
+                await asyncio.wait_for(page.close(), TAB_CLOSE_S)
             except Exception:
                 pass
 
 
-async def _read_directly(cfg: Config, guard: Guard, item_id: str, source: str, emit: Emit) -> Meta | None:
+async def _read_directly(cfg: Config, guard: Guard, item_id: str, source: str, emit: Emit,
+                         control: Control) -> Meta | None:
     """A paper anyone can open, read without the browser. None: the browser route takes over."""
     host = urllib.parse.urlparse(source).hostname or "unknown"
+
+    def count(url: str) -> None:
+        asked = urllib.parse.urlparse(url).hostname or host
+        if host_key(asked) == host_key(host):
+            _count_request(guard, control, item_id, host)  # the turn run_batch claimed for this paper
+        else:
+            guard.record_request(asked)  # a free copy elsewhere
+
     try:
-        found = await direct.read(item_id, source)
+        found = await direct.read(item_id, source, count)
     except direct.RateLimited as e:
         until = guard.record_block(host, "rate_limited", e.retry_after_s)
         meta = Meta(id=item_id, status="rate_limited", source_url=source, fetched_at=_now(),
@@ -815,9 +943,8 @@ async def fetch_item(cfg: Config, context: BrowserContext | Callable[[], Awaitab
     """Plain HTTP if the paper is open to anyone, otherwise (or if that fails) the signed-in browser."""
     host = urllib.parse.urlparse(source).hostname or "unknown"
     if cfg.direct_open_access and host_key(host) not in control.down_hosts:
-        guard.record_request(host)
         try:
-            if meta := await _read_directly(cfg, guard, item_id, source, emit):
+            if meta := await _read_directly(cfg, guard, item_id, source, emit, control):
                 return meta
         except Exception:
             pass  # the browser route still has its chance
@@ -831,13 +958,45 @@ async def fetch_item(cfg: Config, context: BrowserContext | Callable[[], Awaitab
     return await fetch_one(cfg, ctx, guard, item_id, source, emit, control)
 
 
-def _noting_user_action(emit: Emit, keys: set[str], needs_user: asyncio.Event) -> Emit:
+def _noting_user_action(emit: Emit, keys: set[str], needs_user: asyncio.Event, item_id: str) -> Emit:
     def item_emit(event: str, **data) -> None:
         if event == "blocked":
             keys.add(host_key(data["host"]))  # a DOI address may have led to another publisher's queue
             needs_user.set()
+            data["item"] = item_id
         emit(event, **data)
     return item_emit
+
+
+async def _stop_fetch(cfg: Config, task: asyncio.Task, item_id: str, source: str, why: str) -> Meta:
+    """End a fetch that does not end by itself, whatever it is stuck on."""
+    task.cancel()
+    await asyncio.wait({task}, timeout=STOP_TASK_S)
+    if task.done() and not task.cancelled() and not task.exception():
+        return task.result()
+    meta = Meta(id=item_id, status="deferred", source_url=source, fetched_at=_now(),
+                message=f"Not fetched: {why}. Retry later (this says nothing about your access).")
+    library.save(cfg, meta)
+    return meta
+
+
+async def _watch_fetch(task: asyncio.Task, waiter: asyncio.Task, control: Control, item_id: str) -> str:
+    """Wait until the fetch ends or asks for the user; otherwise say why it has to be stopped."""
+    stuck_at = time.monotonic() + ITEM_STUCK_S
+    cancelled_at = None
+    while not (task.done() or waiter.done()):
+        await asyncio.wait({task, waiter}, timeout=min(POLL_S, ITEM_STUCK_S), return_when=asyncio.FIRST_COMPLETED)
+        if not (control.cancelled or item_id in control.dropped):
+            cancelled_at = None  # another agent may have asked for this paper meanwhile
+        elif cancelled_at is None:
+            cancelled_at = time.monotonic()
+        if task.done() or waiter.done():
+            break
+        if cancelled_at is not None and time.monotonic() - cancelled_at >= CANCEL_GRACE_S:
+            return "batch cancelled while this paper was open"
+        if time.monotonic() >= stuck_at:
+            return f"the fetch made no progress for {ITEM_STUCK_S} s"
+    return ""
 
 
 async def run_batch(cfg: Config, context: BrowserContext | Callable[[], Awaitable[BrowserContext]], ids: list[str], *,
@@ -857,25 +1016,55 @@ async def run_batch(cfg: Config, context: BrowserContext | Callable[[], Awaitabl
     order = list(dict.fromkeys(library.normalize_id(i) for i in ids if i.strip()))
     results: dict[str, Meta] = {}
     queues: dict[str, deque[tuple[str, str]]] = {}
-    for item_id in order:
-        cached = library.load_meta(cfg, item_id)
-        if cached and cached.status == "ok" and not refresh:
-            results[item_id] = cached
-            emit("result", meta=cached, cached=True)
-            continue
-        source = cached.source_url if cached and cached.source_url and not _is_unresolved(cached.source_url) \
+
+    def finish(item_id: str, meta: Meta, cached: bool = False) -> None:
+        results[item_id] = meta
+        control.where.pop(item_id, None)
+        control.dropped.discard(item_id)
+        control.prepaid.discard(item_id)  # a fetch stopped before its request leaves no stale mark
+        emit("result", meta=meta, cached=cached)
+
+    async def admit(item_id: str, refresh: bool, placed: dict[str, int]) -> None:
+        if item_id in control.where:
+            return  # another agent's request for this paper is already under way
+        stored = library.load_meta(cfg, item_id)
+        if stored and stored.status == "ok" and not refresh:
+            finish(item_id, stored, cached=True)
+            return
+        source = stored.source_url if stored and stored.source_url and not _is_unresolved(stored.source_url) \
             else await asyncio.to_thread(resolve_url, item_id)
-        if source is None:
-            results[item_id] = _not_found(item_id)
-            library.save(cfg, results[item_id])
-            emit("result", meta=results[item_id], cached=False)
-            continue
-        if detect.is_listing_url(source):
-            results[item_id] = Meta(id=item_id, status="refused", source_url=source,
-                                    message="Not a single-article address; RealRead does not crawl listings.")
-            emit("result", meta=results[item_id], cached=False)
-            continue
-        queues.setdefault(host_key(urllib.parse.urlparse(source).hostname or ""), deque()).append((item_id, source))
+        if item_id in control.dropped:
+            control.dropped.discard(item_id)
+        elif source is None:
+            meta = _not_found(item_id)
+            library.save(cfg, meta)
+            finish(item_id, meta)
+        elif detect.is_listing_url(source):
+            finish(item_id, Meta(id=item_id, status="refused", source_url=source,
+                                 message="Not a single-article address; RealRead does not crawl listings."))
+        else:
+            key = host_key(urllib.parse.urlparse(source).hostname or "")
+            queue = queues.setdefault(key, deque())
+            # Alternate with the papers already waiting, so a short request is not stuck behind a long one.
+            queue.insert(min(2 * placed.get(key, 0) + 1, len(queue)), (item_id, source))
+            placed[key] = placed.get(key, 0) + 1
+            control.where[item_id] = key
+
+    async def admit_all(items: list[str], refresh: bool) -> None:
+        placed: dict[str, int] = {}
+        for item_id in items:
+            try:
+                await admit(item_id, refresh, placed)
+            except Exception as e:  # one bad lookup must not take the other papers with it
+                finish(item_id, Meta(id=item_id, status="deferred", fetched_at=_now(),
+                                     message=f"Not fetched: {type(e).__name__}: {e}. Retry later."))
+
+    async def admit_incoming() -> None:
+        while control.incoming:
+            await admit_all(*control.incoming.popleft())
+
+    await admit_all(order, refresh)
+    admitting: asyncio.Task | None = None
 
     retried: set[str] = set()
     stop_reason = ""  # ends the whole batch
@@ -888,17 +1077,37 @@ async def run_batch(cfg: Config, context: BrowserContext | Callable[[], Awaitabl
             retried.add(item_id)
             queues.setdefault(key, deque()).append((item_id, source))
             return
-        results[item_id] = meta
-        emit("result", meta=meta, cached=False)
+        finish(item_id, meta)
         if meta.status in ("needs_user", "needs_login"):
             # Only this publisher waits for the user; the others go on.
             given_up.append(key)
-            for later_id, later_source in queues.pop(key, ()):
-                results[later_id] = Meta(id=later_id, status="deferred", source_url=later_source,
-                                         message=f"Not fetched: a bot check or sign-in on {key} was not completed in time.")
-                emit("result", meta=results[later_id], cached=False)
+            defer_queue(key, f"Not fetched: a bot check or sign-in on {key} was not completed in time.")
 
-    while (queues or parked) and not control.cancelled:
+    def defer_queue(key: str, message: str) -> None:
+        for item_id, source in queues.pop(key, ()):
+            finish(item_id, Meta(id=item_id, status="deferred", source_url=source, message=message))
+
+    async def drop_unwanted() -> None:
+        for key in list(queues):
+            for item in [x for x in queues[key] if x[0] in control.dropped]:
+                queues[key].remove(item)
+                control.where.pop(item[0], None)
+                control.dropped.discard(item[0])
+            if not queues[key]:
+                del queues[key]
+        for key, (task, item_id, source, _) in list(parked.items()):
+            if item_id in control.dropped:  # its tab must not hold up the publisher for other agents
+                del parked[key]
+                settle(key, item_id, source, await _stop_fetch(cfg, task, item_id, source, "cancelled"))
+
+    def still_admitting() -> bool:
+        return admitting is not None and not admitting.done()
+
+    while (queues or parked or control.incoming or still_admitting()) and not control.cancelled:
+        if control.incoming and not still_admitting():
+            admitting = asyncio.create_task(admit_incoming())
+        if control.dropped:
+            await drop_unwanted()
         for key, (task, item_id, source, _) in list(parked.items()):
             if task.done():
                 del parked[key]
@@ -911,14 +1120,10 @@ async def run_batch(cfg: Config, context: BrowserContext | Callable[[], Awaitabl
                 plans[key] = guard.plan(item_host)
             except QuotaExhausted as e:
                 emit("quota", scope=e.scope, resets_at=e.resets_at)
-                for item_id, source in queues.pop(key):
-                    results[item_id] = Meta(id=item_id, status="deferred", source_url=source,
-                                            message=f"Daily limit reached for {e.scope}; try again later.")
+                defer_queue(key, f"Daily limit reached for {e.scope}; try again later.")
                 if e.scope == "all publishers":
                     for k in list(queues):
-                        for item_id, source in queues.pop(k):
-                            results[item_id] = Meta(id=item_id, status="deferred", source_url=source,
-                                                    message="Daily limit reached for all publishers.")
+                        defer_queue(k, "Daily limit reached for all publishers.")
                     break
         now = time.time()
         for key in [k for k in plans if k in queues and plans[k].reason == "cooldown"]:
@@ -926,51 +1131,72 @@ async def run_batch(cfg: Config, context: BrowserContext | Callable[[], Awaitabl
                 # A long cool-down: leave this publisher for later instead of holding the batch.
                 until = datetime.fromtimestamp(plans[key].ready_at).strftime("%Y-%m-%d %H:%M")
                 emit("cooldown", host=key, until=plans[key].ready_at)
-                for item_id, source in queues.pop(key):
-                    results[item_id] = Meta(id=item_id, status="deferred", source_url=source,
-                                            message=f"{key} is cooling down after rate limiting / bot checks until {until}.")
+                defer_queue(key, f"{key} is cooling down after rate limiting / bot checks until {until}.")
         plans = {k: v for k, v in plans.items() if k in queues}
+        control.plans = {k: (v.ready_at, v.reason) for k, v in plans.items()}
         if not plans:
             if parked:  # nothing else to read: wait for the user's publishers
                 await asyncio.wait([p[0] for p in parked.values()], timeout=POLL_S, return_when=asyncio.FIRST_COMPLETED)
                 continue
-            break
+            if still_admitting():
+                await asyncio.wait({admitting}, timeout=POLL_S)
+            continue
         key = min(plans, key=lambda k: plans[k].ready_at)
         wait = plans[key].ready_at - time.time()
         if wait > 0:
-            if last_wait != key or not parked:
+            # Something may need attention before then: a waiting fetch, or papers just added.
+            watchful = bool(parked) or control.open_ended or still_admitting()
+            if last_wait != key or not watchful:
                 emit("wait", host=key, secs=int(wait), reason=plans[key].reason)
                 last_wait = key
-            if parked:  # look at the waiting fetches regularly too
+            if watchful:
                 await _sleep(min(wait, POLL_S), control)
                 continue
             if not await _sleep(wait, control):
                 break
         last_wait = ""
-        item_id, source = queues[key].popleft()
+        item_id, source = queues[key][0]
+        item_host = urllib.parse.urlparse(source).hostname or key
+        if host_key(item_host) not in control.down_hosts:  # a site under maintenance is not asked at all
+            try:
+                # Another session's RealRead may have taken this publisher's turn since the plan was made.
+                if not guard.claim(item_host).claimed:
+                    continue
+            except QuotaExhausted:
+                continue  # the next round's plan reports it
+            control.prepaid.add(item_id)
+        queues[key].popleft()
         if not queues[key]:
             del queues[key]
         keys = {key}
         needs_user = asyncio.Event()
         task = asyncio.create_task(fetch_item(cfg, context, guard, item_id, source,
-                                             _noting_user_action(emit, keys, needs_user), control))
+                                             _noting_user_action(emit, keys, needs_user, item_id), control))
         waiter = asyncio.create_task(needs_user.wait())
-        await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        control.reading = item_id
+        try:
+            stuck = await _watch_fetch(task, waiter, control, item_id)
+        finally:
+            control.reading = ""
         waiter.cancel()
-        if task.done():
+        if stuck:
+            settle(key, item_id, source, await _stop_fetch(cfg, task, item_id, source, stuck))
+        elif task.done():
             settle(key, item_id, source, task.result())
         else:
             parked[key] = (task, item_id, source, keys)  # goes on by itself once the user has acted
 
+    if admitting is not None:
+        admitting.cancel()
     for key, (task, item_id, source, _) in parked.items():  # cancelled: they stop at their next poll
-        settle(key, item_id, source, await task)
+        await asyncio.wait({task}, timeout=CANCEL_GRACE_S)
+        settle(key, item_id, source, task.result() if task.done() else
+               await _stop_fetch(cfg, task, item_id, source, "batch cancelled while this paper was open"))
 
     if control.cancelled:
         stop_reason = stop_reason or "cancelled"
     for key in list(queues):
-        for item_id, source in queues.pop(key):
-            results[item_id] = Meta(id=item_id, status="deferred", source_url=source,
-                                    message=f"Not fetched: batch stopped ({stop_reason}).")
+        defer_queue(key, f"Not fetched: batch stopped ({stop_reason}).")
     if given_up and not stop_reason:
         stop_reason = "bot check or sign-in not completed in time on " + ", ".join(given_up)
     if stop_reason:

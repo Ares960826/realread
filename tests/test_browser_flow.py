@@ -6,13 +6,15 @@ Run with: uv run pytest -m browser   (needs a local Google Chrome)
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from playwright.async_api import async_playwright
 
-from realread import fetcher, notify
+from realread import fetcher, library, notify
 from realread.config import Config, default_chrome
 from realread.fetcher import Control, run_batch
+from realread.library import Meta
 from realread.policy import Guard, Limits
 
 pytestmark = pytest.mark.browser
@@ -39,6 +41,11 @@ PAGES = {
                                         "<div class='cf-challenge'>verify</div></body></html>"),
     "/science/article/pii/DOWN": (200, "<html><head><title>Maintenance</title></head><body>ScienceDirect is "
                                        "undergoing scheduled maintenance. We'll be back soon.</body></html>"),
+    "/science/article/pii/SHORTFULL": (200, article("Short full", '<div id="body">' + "".join(
+        f"<h2>{h}</h2><p>{BODY[:2600]}</p>" for h in ("1. Introduction", "2. Methods", "3. Results", "4. Discussion"))
+        + "</div>", "3")),
+    "/science/article/pii/SHORTPART": (200, article("Short part", '<div id="body"><h2>Notes</h2><p>'
+                                                    + BODY[:9000] + "</p></div>", "4")),
     "/science/article/pii/LIMITED": (429, "<html><head><title>Too many</title></head><body>slow down</body></html>"),
 }
 
@@ -49,6 +56,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(fetcher, "DWELL_S", (0.05, 0.1))
     monkeypatch.setattr(fetcher, "PDF_DELAY_S", (0.0, 0.01))
     monkeypatch.setattr(fetcher, "AUTO_CLEAR_S", 1)
+    monkeypatch.setattr(fetcher, "SETTLE_BACK_S", 0.6)
     monkeypatch.setattr(fetcher, "POLL_S", 0.3)
     cfg = Config(profile_dir=str(tmp_path / "p"), library_dir=str(tmp_path / "lib"), chrome_path=default_chrome(),
                  max_wait_for_user_s=3, direct_open_access=False)
@@ -758,6 +766,22 @@ def test_renewal_is_remembered_between_batches(env, monkeypatch):
     assert len(calls) == 1
 
 
+def test_an_old_renewal_in_a_long_batch_is_checked_again(env, monkeypatch):
+    """A shared queue runs for hours; a renewal must not stand for the whole batch (IEEE, 2026-11-02)."""
+    from realread import policy
+
+    cfg, guard = env
+    cfg.idp_entity_id = IDP
+    monkeypatch.setattr(fetcher, "AUTO_SIGN_IN_S", 1.5)
+    monkeypatch.setattr(policy, "AUTO_SIGN_IN_SPACING_S", 0.0)
+    monkeypatch.setattr(policy, "RENEWAL_FRESH_S", 0.0)  # the first renewal is already old for the second paper
+    calls = []
+    results = asyncio.run(_sso_context(lambda ctx: run_batch(cfg, ctx, [U + "CLOSED1", U + "CLOSED2"], guard=guard),
+                                       True, licensed=False, closed_html=SILENT_HTML, calls=calls))
+    assert all(r.status == "no_access" for r in results), results
+    assert len(calls) == 2
+
+
 def test_recent_renewal_does_not_override_a_page_asking_to_sign_in(env):
     """The session can end within the hour: a page that asks to sign in is not a missing licence."""
     cfg, guard = env
@@ -1040,3 +1064,460 @@ def test_sign_in_error_on_the_way_is_retried_once(env, monkeypatch):
     assert "auto_sign_in_again" in events and "blocked" not in events
     assert events.count("auto_sign_in") == 1  # one attempt in the books
 
+
+# -- a fetch that hangs must not hold up the batch ---------------------------------------------------
+
+async def _hang(*a, **k):
+    await asyncio.Event().wait()
+
+
+def test_tab_that_will_not_close_does_not_stop_the_batch(env, monkeypatch):
+    from playwright.async_api import Page
+    cfg, guard = env
+    monkeypatch.setattr(fetcher, "TAB_CLOSE_S", 0.2)
+    monkeypatch.setattr(Page, "close", _hang)
+    results = run(lambda ctx: asyncio.wait_for(run_batch(cfg, ctx, [U + "FULL1", U + "FULL2"], guard=guard), 60))
+    assert [m.status for m in results] == ["ok", "ok"], results
+
+
+def test_stuck_fetch_is_deferred_and_the_next_paper_goes_on(env, monkeypatch):
+    cfg, guard = env
+
+    async def first_hangs(cfg_, ctx, guard_, item_id, source, *a):
+        if item_id.endswith("FULL1"):
+            await _hang()
+        return Meta(id=item_id, status="ok", source_url=source)
+
+    monkeypatch.setattr(fetcher, "fetch_item", first_hangs)
+    monkeypatch.setattr(fetcher, "ITEM_STUCK_S", 0.3)
+    monkeypatch.setattr(fetcher, "STOP_TASK_S", 0.2)
+    results = run(lambda ctx: asyncio.wait_for(run_batch(cfg, ctx, [U + "FULL1", U + "FULL2"], guard=guard), 60))
+    assert [m.status for m in results] == ["deferred", "ok"], results
+    assert "no progress" in results[0].message
+
+
+def test_cancel_ends_a_batch_stuck_on_a_fetch(env, monkeypatch):
+    cfg, guard = env
+    monkeypatch.setattr(fetcher, "fetch_item", _hang)
+    monkeypatch.setattr(fetcher, "CANCEL_GRACE_S", 0.2)
+    monkeypatch.setattr(fetcher, "STOP_TASK_S", 0.2)
+    control = Control()
+
+    async def go(ctx):
+        batch = asyncio.create_task(run_batch(cfg, ctx, [U + "FULL1", U + "FULL2"], guard=guard, control=control))
+        await asyncio.sleep(0.5)
+        control.cancelled = True
+        return await asyncio.wait_for(batch, 30)
+
+    results = run(go)
+    assert {m.status for m in results} == {"deferred"}, results
+
+
+def _manager(monkeypatch, cfg, guard):
+    """A JobManager whose batches read synthetic pages in a headless Chrome."""
+    from contextlib import asynccontextmanager
+
+    from realread import jobs as jobs_module
+
+    real_batch = jobs_module.run_batch
+
+    @asynccontextmanager
+    async def ctx(_):
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(channel="chrome", headless=True)
+            context = await browser.new_context()
+
+            async def handle(route):
+                path = route.request.url.split("sciencedirect.com", 1)[-1].split("?")[0]
+                status, html = PAGES.get(path, (404, "<html><title>nf</title></html>"))
+                await route.fulfill(status=status, body=html, content_type="text/html")
+
+            await context.route("https://www.sciencedirect.com/**", handle)
+            yield context
+            await browser.close()
+
+    monkeypatch.setattr(jobs_module, "lazy_context", ctx)
+    monkeypatch.setattr(jobs_module, "run_batch", lambda *a, **k: real_batch(*a, guard=guard, **k))
+    return jobs_module.JobManager()
+
+
+async def _until_ended(manager, *jobs):
+    for job in jobs:
+        for _ in range(600):
+            await manager.wait(job, 0.5)
+            if job.state != "running":
+                break
+    await asyncio.wait_for(manager.worker, 30)
+
+
+def test_parallel_agents_share_the_queue_and_read_a_shared_paper_once(env, monkeypatch):
+    cfg, guard = env
+    manager = _manager(monkeypatch, cfg, guard)
+
+    async def go():
+        first = manager.start(cfg, [U + "FULL1", U + "FULL2"])
+        second = manager.start(cfg, [U + "FULL2", U + "SAME1"])
+        await _until_ended(manager, first, second)
+        return first, second
+
+    first, second = asyncio.run(go())
+    assert (first.state, second.state) == ("finished", "finished")
+    assert {m.id for m in first.results} == {library.normalize_id(U + "FULL1"), library.normalize_id(U + "FULL2")}
+    assert {m.id for m in second.results} == {library.normalize_id(U + "FULL2"), library.normalize_id(U + "SAME1")}
+    assert {m.status for m in first.results + second.results} == {"ok"}
+    opened = [json.loads(line)["id"] for line in (cfg.library / "audit.jsonl").read_text().splitlines()]
+    assert sorted(opened) == sorted(library.normalize_id(U + x) for x in ("FULL1", "FULL2", "SAME1"))
+
+
+def test_a_job_submitted_after_the_queue_emptied_still_runs(env, monkeypatch):
+    cfg, guard = env
+    manager = _manager(monkeypatch, cfg, guard)
+
+    async def go():
+        first = manager.start(cfg, [U + "FULL1"])
+        await _until_ended(manager, first)
+        stored = manager.start(cfg, [U + "FULL1"])  # stored: no fetch at all
+        second = manager.start(cfg, [U + "FULL2"])
+        await _until_ended(manager, second)
+        return stored, second
+
+    stored, second = asyncio.run(go())
+    assert stored.state == "finished" and stored.results[0].status == "ok"
+    assert second.state == "finished" and second.results[0].status == "ok"
+
+
+def test_cancelling_one_job_leaves_the_others_paper_alone(env, monkeypatch):
+    cfg, guard = env
+    manager = _manager(monkeypatch, cfg, guard)
+
+    async def go():
+        mine = manager.start(cfg, [U + "FULL1", U + "FULL2", U + "SAME1"])
+        other = manager.start(cfg, [U + "SAME1"])
+        manager.cancel(mine)
+        await _until_ended(manager, other)
+        return mine, other
+
+    mine, other = asyncio.run(go())
+    assert mine.state == "cancelled"
+    assert other.state == "finished" and other.results[0].status == "ok"
+
+
+def test_cancelling_a_job_waiting_for_the_user_frees_the_publisher(env, monkeypatch):
+    cfg, guard = env
+    monkeypatch.setattr(fetcher, "STOP_TASK_S", 0.5)
+    manager = _manager(monkeypatch, cfg, guard)
+
+    async def go():
+        mine = manager.start(cfg, [U + "CHECK"])
+        for _ in range(60):
+            await asyncio.sleep(0.2)
+            if manager.state(mine) == "waiting_for_user":
+                break
+        assert manager.state(mine) == "waiting_for_user"
+        other = manager.start(cfg, [U + "FULL1"])
+        manager.cancel(mine)
+        await _until_ended(manager, other)
+        return mine, other
+
+    mine, other = asyncio.run(go())
+    assert mine.state == "cancelled"
+    assert other.state == "finished" and other.results[0].status == "ok"
+    assert not manager.blocked
+
+
+def test_short_html_counts_as_full_text_only_with_the_body_sections(env):
+    cfg, guard = env
+    results = run(lambda ctx: run_batch(cfg, ctx, [U + "SHORTFULL", U + "SHORTPART"], guard=guard))
+    full, part = results
+    assert full.status == "ok" and "body sections found" in full.extra["full_text_evidence"], full
+    assert part.status == "partial" and "found: none" in part.message, part
+
+
+def test_a_check_service_the_site_redirects_to_is_not_taken_for_the_publisher(env):
+    cfg, guard = env
+    cfg.max_wait_for_user_s = 20
+    check_url = "https://validate.perfdrive.com/?ssc=1"
+    state = {}
+
+    async def scenario():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(channel="chrome", headless=True)
+            ctx = await browser.new_context()
+
+            async def handle(route):
+                url = route.request.url
+                if url.startswith(check_url):
+                    await route.fulfill(status=200, body=CHECK_HTML, content_type="text/html")
+                elif state.get("answered"):
+                    await route.fulfill(status=200, body=FULL_HTML, content_type="text/html")
+                else:
+                    await route.fulfill(status=302, headers={"Location": check_url})
+
+            await ctx.route("**/*", handle)
+
+            def emit(event, **d):
+                if event == "blocked":
+                    async def answer():
+                        await asyncio.sleep(0.3)
+                        state["answered"] = True
+                        page = next(p for p in ctx.pages if p.url.startswith(check_url))
+                        await page.goto(U + "R1")
+                    asyncio.get_running_loop().create_task(answer())
+
+            try:
+                return await run_batch(cfg, ctx, [U + "R1"], guard=guard, emit=emit)
+            finally:
+                await browser.close()
+
+    results = asyncio.run(scenario())
+    assert results[0].status == "ok", results[0]
+    assert "perfdrive.com" not in guard.usage()["hosts"]
+    assert all("perfdrive" not in e.get("host", "") for e in guard.audit_tail())
+
+
+def test_papers_open_in_background_tabs(env):
+    """A foreground tab makes Chrome the active app and takes the user's focus once per paper."""
+    cfg, guard = env
+
+    async def scenario(ctx):
+        await ctx.new_page()  # the dedicated Chrome always has a window
+
+        async def no_foreground_tabs():
+            raise AssertionError("a paper was opened in a foreground tab")
+
+        ctx.new_page = no_foreground_tabs
+        return await run_batch(cfg, ctx, [U + "BG1"], guard=guard)
+
+    results = asyncio.run(_site_context(scenario, lambda url: (200, FULL_HTML, "text/html")))
+    assert results[0].status == "ok", results[0]
+
+
+def test_a_check_waits_for_the_user_to_come_to_chrome_before_selecting_its_tab(env, monkeypatch):
+    """Selecting a tab makes Chrome the active app: the notification calls the user, the tab waits for them."""
+    from playwright.async_api import Page
+
+    from realread import browser
+
+    cfg, guard = env
+    cfg.max_wait_for_user_s = 20
+    state = {"polls": 0, "fronted_at": None}
+
+    def chrome_in_front(_cfg):
+        state["polls"] += 1
+        return state["polls"] >= 3  # the user switches to Chrome on the third look
+
+    original = Page.bring_to_front
+
+    async def bring_to_front(self):
+        state["fronted_at"] = state["fronted_at"] or state["polls"]
+        state["done"] = True  # and then deals with the check
+        await original(self)
+
+    monkeypatch.setattr(browser, "chrome_in_front", chrome_in_front)
+    monkeypatch.setattr(Page, "bring_to_front", bring_to_front)
+
+    def respond(url):
+        return 200, FULL_HTML if state.get("done") else CHECK_HTML, "text/html"
+
+    async def scenario(ctx):
+        async def reload_when_done():
+            while not state.get("done"):
+                await asyncio.sleep(0.1)
+            for p in ctx.pages:
+                if "W1" in p.url:
+                    await p.reload()
+        asyncio.get_running_loop().create_task(reload_when_done())
+        return await run_batch(cfg, ctx, [U + "W1"], guard=guard)
+
+    results = asyncio.run(_site_context(scenario, respond))
+    assert results[0].status == "ok", results[0]
+    assert state["fronted_at"] == 3  # not when the check appeared, only once the user was in Chrome
+
+
+def test_a_bot_check_that_comes_up_while_reading_goes_to_the_user_not_no_access(env):
+    """IOP 2026-11-02: Radware sent the tab to its check page after the article had opened."""
+    cfg, guard = env
+    cfg.max_wait_for_user_s = 20
+    check_url = "https://validate.perfdrive.com/?ssc=1"
+    state = {}
+    # The article page sends the visitor to the check service on their first scroll. The address is put
+    # together in the script, as a check address written in a short page already marks it as a check.
+    sends_to_check = SILENT_HTML.replace("</body>", "<script>addEventListener('wheel', () => location.href = "
+                                         "'https://validate.' + 'perf' + 'drive.com/?ssc=1', {once: true})</script></body>")
+
+    def respond(url):
+        if url.startswith(check_url):
+            return 200, CHECK_HTML, "text/html"
+        return 200, FULL_HTML if state.get("answered") else sends_to_check, "text/html"
+
+    async def scenario(ctx):
+        def emit(event, **d):
+            if event == "blocked":
+                async def answer():
+                    await asyncio.sleep(0.3)
+                    state["answered"] = True
+                    page = next(p for p in ctx.pages if p.url.startswith(check_url))
+                    await page.goto(U + "M1")
+                asyncio.get_running_loop().create_task(answer())
+        return await run_batch(cfg, ctx, [U + "M1"], guard=guard, emit=emit)
+
+    results = asyncio.run(_site_context(scenario, respond))
+    assert results[0].status == "ok", results[0]
+
+
+OPTICA_ABSTRACT = "https://opg.optica.org/ao/abstract.cfm?uri=ao-1-2-3"
+
+
+async def _optica_context(fn, signed_in: dict):
+    """Optica-like pages: the abstract page shows a no-access notice and no sign-in prompt; the full text
+    has a page of its own, readable once signed in."""
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(channel="chrome", headless=True)
+        ctx = await browser.new_context()
+
+        async def handle(route):
+            url = route.request.url
+            if "/fulltext.cfm" in url and signed_in["yes"]:
+                html = article("Optica paper", f"<article><h2>1. Introduction</h2><p>{BODY}</p></article>")
+            elif signed_in["yes"]:
+                html = ("<html><head><title>Optica paper</title></head><body><h1>Optica paper</h1>"
+                        "<p>Abstract only.</p><a href='/ao/fulltext.cfm?uri=ao-1-2-3'>Full Text</a></body></html>")
+            else:
+                html = ("<html><head><title>Optica paper</title></head><body><h1>Optica paper</h1><p>Abstract only.</p>"
+                        "<div>Not Accessible</div><div>Your library or personal account may give you access</div>"
+                        "<a href='/user/login.cfm'>LOGIN</a></body></html>")
+            await route.fulfill(status=200, body=html, content_type="text/html")
+
+        await ctx.route("https://opg.optica.org/**", handle)
+        try:
+            return await fn(ctx)
+        finally:
+            await browser.close()
+
+
+def test_optica_no_access_notice_waits_for_the_user_and_reads_the_full_text_page(env):
+    cfg, guard = env
+    cfg.max_wait_for_user_s = 20
+    signed_in = {"yes": False}
+
+    async def scenario(ctx):
+        def emit(event, **d):
+            if event == "blocked":
+                async def user_signs_in():
+                    await asyncio.sleep(0.5)
+                    signed_in["yes"] = True
+                    page = next(p for p in ctx.pages if "abstract.cfm" in p.url)
+                    await page.reload()  # back on the abstract page, now with access
+                asyncio.get_running_loop().create_task(user_signs_in())
+
+        return await run_batch(cfg, ctx, [OPTICA_ABSTRACT], guard=guard, emit=emit)
+
+    results = asyncio.run(_optica_context(scenario, signed_in))
+    assert results[0].status == "ok", results[0].message
+    assert "fulltext.cfm" in results[0].final_url
+
+
+def test_optica_no_access_notice_is_not_called_extractable(env):
+    cfg, guard = env
+    results = asyncio.run(_optica_context(
+        lambda ctx: run_batch(cfg, ctx, [OPTICA_ABSTRACT], guard=guard), {"yes": False}))
+    assert results[0].status == "needs_login", results[0].message
+
+
+def test_optica_signed_in_abstract_page_goes_on_to_the_full_text(env):
+    cfg, guard = env
+    results = asyncio.run(_optica_context(
+        lambda ctx: run_batch(cfg, ctx, [OPTICA_ABSTRACT], guard=guard), {"yes": True}))
+    assert results[0].status == "ok", results[0].message
+
+
+# -- open access pages that a publisher's new layout or a PDF check used to send to a sign-in (2026-12-06) -----
+
+MDPI_URL = "https://www.mdpi.com/2072-4292/1/1/1"
+MDPI_CC = ("This article is an open access article distributed under the terms and conditions of the Creative "
+           "Commons Attribution (CC BY) license.")
+
+
+def _mdpi_page(body: str) -> str:
+    return (f"<html><head><title>A paper</title><meta name='citation_title' content='A paper'>"
+            f"<meta name='citation_pdf_url' content='{MDPI_URL}/pdf'></head><body><nav>Sign In / Sign Up</nav>"
+            f"{body}<p>{MDPI_CC}</p></body></html>")
+
+
+def test_mdpi_new_layout_is_read_from_its_article_contents(env):
+    cfg, guard = env
+    sections = "".join(f"<section><h2>{h}</h2><p>{BODY[:6000]}</p></section>"
+                       for h in ("1. Introduction", "2. Methods", "3. Results", "4. Conclusions"))
+    asked = []
+
+    def respond(url):
+        asked.append(url)
+        if url.endswith("/pdf"):
+            return 404, "", "text/html"
+        return 200, _mdpi_page(f"<div id='article-contents' class='prose'>{sections}</div>"), "text/html"
+
+    events = []
+    results = asyncio.run(_site_context(
+        lambda ctx: run_batch(cfg, ctx, [MDPI_URL], guard=guard, emit=lambda k, **d: events.append(k)), respond))
+    assert results[0].status == "ok" and results[0].method == "html", results[0]
+    assert not [u for u in asked if u.endswith("/pdf")]  # the HTML is long enough: no 66 MB PDF download
+    assert not [e for e in events if e.startswith("auto_sign_in") or e == "blocked"], events
+
+
+def test_open_access_wording_of_mdpi_never_starts_a_sign_in(env):
+    cfg, guard = env
+    events = []
+    results = asyncio.run(_site_context(
+        lambda ctx: run_batch(cfg, ctx, [MDPI_URL], guard=guard, emit=lambda k, **d: events.append(k)),
+        lambda url: (404, "", "text/html") if url.endswith("/pdf")
+        else (200, _mdpi_page("<p>An unfamiliar layout.</p>"), "text/html")))
+    assert results[0].status == "not_extracted", results[0]
+    assert "open access" in results[0].message
+    assert not [e for e in events if e.startswith("auto_sign_in") or e == "blocked"], events
+
+
+def test_sign_in_that_returns_to_the_article_under_another_address(env):
+    """SPIE, 2026-12-06: before sign-in a DOI visit stops at the publisher's redirect address; the sign-in then
+    returns to the article page itself. That is the same article (same DOI), not a sign-in still to finish."""
+    cfg, guard = env
+    cfg.idp_entity_id = IDP
+    start = "https://www.sciencedirect.com/redirect/proceeding?doi=10.1000/spie.1"
+    article_page = "https://www.sciencedirect.com/science/article/doi/10.1000/spie.1.full"
+    state = {"signed": False}
+    events = []
+
+    async def go():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(channel="chrome", headless=True)
+            ctx = await browser.new_context()
+
+            async def publisher(route):
+                url = route.request.url
+                if "/redirect/" in url and state["signed"]:  # a page-side redirect: a 302 here leaves the test's routes
+                    await route.fulfill(status=200, content_type="text/html",
+                                        body=f"<html><head><meta http-equiv='refresh' content='0;url={article_page}'>"
+                                             "</head></html>")
+                elif "/redirect/" in url:
+                    await route.fulfill(status=200, body=PREVIEW_HTML, content_type="text/html")
+                else:
+                    await route.fulfill(status=200, content_type="text/html",
+                                        body=FULL_HTML if state["signed"] else PREVIEW_HTML)
+
+            async def institution_login(route):
+                from urllib.parse import parse_qs, urlparse
+                back = parse_qs(urlparse(route.request.url).query)["appReturnURL"][0]
+                state["signed"] = True
+                await route.fulfill(status=200, content_type="text/html",
+                                    body=f"<html><head><meta http-equiv='refresh' content='0;url={back}'></head></html>")
+
+            await ctx.route("**/*", lambda route: route.abort())  # never a real site
+            await ctx.route("https://www.sciencedirect.com/**", publisher)
+            await ctx.route("https://auth.elsevier.com/**", institution_login)
+            try:
+                return await run_batch(cfg, ctx, [start], guard=guard, emit=lambda k, **d: events.append(k))
+            finally:
+                await browser.close()
+
+    results = asyncio.run(go())
+    assert results[0].status == "ok", (events, results[0])
+    assert events.count("auto_sign_in") == 1 and "auto_sign_in_again" not in events and "blocked" not in events, events

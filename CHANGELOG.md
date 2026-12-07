@@ -2,6 +2,51 @@
 
 ## 0.1.0 (unreleased)
 
+- MDPI's new article pages are read from their HTML (`#article-contents`) instead of a large PDF, and MDPI's
+  wording ("an open access article distributed under the terms and conditions of the Creative Commons") counts
+  as open access, so an open article that cannot be read is no longer sent to a sign-in.
+- After a sign-in that returns to the article under another address (SPIE: a DOI visit that stopped at its
+  `/redirect/...?doi=` address comes back on the article page), the article is recognised by its DOI and read,
+  instead of RealRead signing in again and then waiting for the user.
+- The outline of a PDF text is far cleaner. It finds IEEE-style headings (the number on one line, the title on
+  the next), run-in headings ("2.2. Setup. We ...") and "I.INTRODUCTION", and no longer takes author
+  affiliations, wrapped sentence lines, equation fragments, footnote URLs, table values or a table's "Method"
+  column header for headings. Such false headings used to end a `section` early, which looked like its end.
+  A section read from a PDF text now says that its end is guessed and where the text goes on.
+- The MCP instructions ask agents to read through the outline and `section` (or `search_fulltext`) rather
+  than grepping the stored files, and to ask for the outline alone with `max_chars=1000`.
+- A bot check that comes up while an article is being read (Radware on IOP sends the tab away after it opened)
+  goes to the user and the article is read again, instead of being reported as `no_access`.
+- After an automatic sign-in, the way back to the article gets a few seconds before the user is called, so a sign-in
+  that finishes by itself no longer sends a needless notification. A sign-in the user completes counts as a renewal.
+- Titles no longer carry the site name that IEEE puts in its own citation title (" | IEEE Journals & Magazine").
+- Reading papers no longer takes the user's focus. Each paper opens in a background tab (a foreground tab made
+  Chrome the active app on macOS, once per paper), and when RealRead has to start Chrome or open its window, focus
+  goes back to the app the user was in. When a check or sign-in needs the user, the desktop notification calls
+  them and Chrome stays where it is; the tab is selected once they switch to Chrome (macOS; elsewhere as before).
+- A closed article after a re-sign-in counts as unlicensed only within 10 minutes of it (when another re-sign-in
+  could not run anyway), not for an hour or the whole batch. In the shared queue the batch lasts as long as the
+  server, so an expired IEEE session had made licensed papers `no_access`.
+- A paper that goes to a publisher by the direct route and then the browser counts as one request there, not two.
+- A bot-check service a site redirects to (such as `validate.perfdrive.com`) is never taken for the paper's
+  publisher; a tab still at that service after the wait is reported as waiting for the user, not `not_extracted`.
+- Job notes about one publisher go only to the jobs with papers there. A publisher whose spacing already allows it
+  says `in_line` while another paper is open, instead of a bare "opens in 0 s".
+- arXiv gets its own published rules instead of the defaults: at least 15 s apart (robots.txt `Crawl-delay`), no
+  hourly or daily cap, no burst pause. Other sites are unchanged; a stricter config still applies.
+- Several RealRead processes (other sessions, Codex, OpenCode) can no longer open the same publisher at once:
+  checking and recording a request is one step under the shared file lock.
+- `read_fulltext` returns the stored file's path and SHA-256 (and the PDF's path), so quotes can be checked.
+- Short HTML text (5,000–15,000 chars) is `ok` when the PDF is no longer or the article's body sections are there;
+  the evidence is stored. `partial` says what is missing.
+- Agents working in parallel no longer fight over RealRead. `fetch_fulltext` never answers "busy": all jobs of a
+  server share one queue, each sees only its own papers and when their publishers open next, a shared paper is
+  opened once, stored papers return at once, requests alternate per publisher, and a bot check only concerns jobs
+  with papers there. `cancel_job` ends only that job. The limits are unchanged and stay per publisher.
+- A job no longer ends with papers unaccounted for: those deferred by a daily limit or long cool-down are reported
+  (a job could say `finished` at 25/46). A broken doi.org answer no longer fails the whole job.
+- A tab that will not close, or any fetch that hangs, no longer stops a batch for good: the tab is left open, the
+  paper is deferred after 10 minutes without progress, the next one goes on, and `cancel_job` always ends the batch.
 - Windows: checking whether a fetch is running no longer sends Ctrl+C to that process.
 - Keeping the sign-in is RealRead's job again. The limit of 3 automatic re-sign-ins a day is replaced by
   10 minutes between attempts (a ceiling of 48 a day stops failing loops). Without a direct link, or when a

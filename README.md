@@ -5,10 +5,16 @@
 [中文说明](README.zh-CN.md)
 
 Agents can search and read open-access papers, but most of the literature sits behind
-subscriptions that you (through your university or library) already pay for. RealRead lets an
-agent read those full texts **with your existing access** for literature reviews: it opens papers
-in a dedicated Chrome window where you have signed in once, extracts the article body (HTML or
-PDF), and keeps it in a local full-text library that the agent can read and search via MCP.
+subscriptions that you (through your university or library) already pay for, so a search usually
+gives the agent only titles and abstracts. During a literature review you often cannot tell yet
+whether a paper is worth downloading. RealRead gives the agent a way to look further into such a
+paper online **with your existing access**, without you downloading it: it opens the paper in a
+dedicated Chrome window where you have signed in once, extracts the article body (HTML or PDF),
+and keeps it in a local full-text library that the agent can read and search via MCP.
+
+RealRead is an aid, not a reading pipeline. The agent keeps working as it normally does and calls
+RealRead only for the papers whose abstract is not enough; it then reads the sections it needs
+(the outline gives each heading's offset) or searches for passages, rather than every word.
 
 **The red line:** RealRead only reads what your own account can already open. It never solves
 CAPTCHAs, never works around paywalls or access controls, and is built not to crawl.
@@ -31,7 +37,7 @@ CAPTCHAs, never works around paywalls or access controls, and is built not to cr
    | status | meaning |
    |---|---|
    | `ok` | full text stored |
-   | `partial` | possibly not the full text: short text and no PDF to compare (a short article, or only the abstract) |
+   | `partial` | possibly not the full text: short text, no PDF to compare and not all of an article's sections; the message says what is missing |
    | `no_access` | your account cannot open this paper |
    | `not_extracted` | no article text found, and the page does not ask you to sign in; try another channel |
    | `not_found` | doi.org does not know this DOI, or the id is neither a DOI nor a URL; no page was opened |
@@ -51,6 +57,8 @@ These limits are compiled in. The config file can make them **stricter, never lo
 | one request at a time per publisher, spaced by | ≥ 20 s (× 1–1.5 random jitter) |
 | longer break after every 8 papers from one publisher | 2–5 min |
 | per publisher | ≤ 20 papers / hour, ≤ 80 / 24 h |
+| a site that publishes its own rules for automated access | exactly those rules instead (arXiv: ≥ 15 s apart as in its robots.txt, no hourly or daily cap) |
+| several sessions or agent clients at once | the spacing holds for all of them together: each request is checked and recorded in one step under a shared file lock |
 | all publishers together | no built-in cap (the config file may set one: `max_total_day`) |
 | one journal issue | ≤ 10 papers / day (no whole-issue downloads) |
 | a bot check that clears by itself | nothing; it is only logged |
@@ -60,12 +68,16 @@ These limits are compiled in. The config file can make them **stricter, never lo
 | listings, search and table-of-contents pages | refused; links are never followed |
 | audit log | every opened paper is logged (`realread log`) |
 
-Publishers are interleaved, so a batch of several hundred papers runs for hours to a day or two
-without any single site seeing a burst. Quotas and cool-downs are stored on disk and survive
+Publishers are interleaved, so a long list of papers is spread over hours without any single
+site seeing a burst. Quotas and cool-downs are stored on disk and survive
 restarts.
 
+Reading papers does not take your focus: each paper opens in a background tab, and if RealRead has to start
+Chrome, focus goes back to the app you were in.
+
 **When a bot check or a sign-in page appears, that publisher pauses**: you get a desktop
-notification, the tab comes to the front, and RealRead waits (30 min by default) until you have
+notification (Chrome does not jump in front of your work; when you switch to it, the tab that needs
+you is already selected), and RealRead waits (30 min by default) until you have
 dealt with it in the browser. Other publishers go on meanwhile in background tabs, under their own
 limits. If you end up somewhere else, such as the publisher's home page, RealRead opens the paper
 again. It then continues, more slowly for that publisher after a bot check. If nobody responds,
@@ -176,6 +188,10 @@ uv run realread sso --learn                # remember your institution for autom
 uv run realread institution "<name>"       # look up your institution's sign-in and library proxy
 ```
 
+A Chrome that RealRead started for a fetch is quit again when the work is done (the MCP server waits two
+minutes for more papers first). It stays open while a tab waits for you, while you are using it, or if you
+opened it yourself. Set `close_browser_when_done = false` in the config to keep it running.
+
 MCP (Claude Code shown; any MCP client works):
 
 ```bash
@@ -186,10 +202,15 @@ claude mcp add --scope user realread -- uv run --directory /path/to/realread rea
 |---|---|
 | `fetch_fulltext(ids)` | start a background job (up to 300 ids); returns progress after `wait_s` |
 | `job_status(job_id)` | progress; `state: waiting_for_user` + `action_required` when you are needed |
-| `cancel_job(job_id)` | stop your own job after the current paper |
-| `read_fulltext(id, offset)` | read a stored full text in chunks |
+| `cancel_job(job_id)` | stop your own job; papers another job also wants go on |
+| `read_fulltext(id, section=…)` | read the part you need: the first call gives the outline (headings and offsets), `section` reads one section, `offset` continues; also gives the stored file's path and SHA-256, for checking quotes |
 | `search_fulltext(pattern)` | regex search across the library, with snippets |
 | `library_status()` | stored items, problems and remaining quota |
+
+Agents working in parallel can all call `fetch_fulltext` at once. They share one queue: each gets its own job
+and sees only its own papers, a paper two agents want is opened once, stored papers return immediately, and
+requests alternate per publisher so a short one is not stuck behind a long one. The limits above stay per
+publisher, so parallel agents do not read any faster.
 
 The server speaks stdio only: RealRead is a personal, local tool, not a shared service. After
 updating RealRead, restart your MCP client so it loads the new code.

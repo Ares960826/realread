@@ -87,6 +87,9 @@ class Config:
     max_per_host_day: int = 0
     max_total_day: int = 0
     max_per_issue_day: int = 0
+    # Quit the dedicated Chrome when the fetches are done, if RealRead started it and no tab is left
+    # for you. A Chrome you opened yourself (or `realread login`) is never closed.
+    close_browser_when_done: bool = True
     # How long a batch waits for you to clear a bot check or log in before it stops.
     max_wait_for_user_s: int = 1800
     # "auto", "en" or "zh".

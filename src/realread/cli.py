@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__, config, institutions, library, proxy, sso
-from .browser import cdp_url, chrome_running, close_chrome, fetches_running, lazy_context, open_tab
+from .browser import cdp_url, chrome_running, close_chrome, close_if_done, fetches_running, lazy_context, open_tab
 from .fetcher import Control, resolve_url, run_batch
 from .i18n import set_language, t
 from .policy import Guard, effective_limits
@@ -195,11 +195,10 @@ def cmd_open(args: argparse.Namespace) -> None:
     source = resolve_url(item_id)
     host = urllib.parse.urlparse(source).hostname or ""
     guard = Guard(cfg)
-    plan = guard.plan(host)
-    if (wait := plan.ready_at - time.time()) > 0:
+    while not (plan := guard.claim(host)).claimed:
+        wait = max(0.0, plan.ready_at - time.time())
         print(t("ev.wait", secs=int(wait), host=host, reason=t(f"reason.{plan.reason or 'interval'}")))
         time.sleep(wait)
-    guard.record_request(host)
     guard.audit(id=item_id, host=host, status="opened_for_user")
     open_tab(cfg, proxy.rewrite(cfg, source))
     print(source)
@@ -349,6 +348,8 @@ def cmd_fetch(args: argparse.Namespace) -> None:
         print(t("ev.stopped", why="Ctrl+C"))
         return
     print(t("fetch.summary", v=dict(Counter(m.status for m in results))))
+    if cfg.close_browser_when_done and asyncio.run(close_if_done(cfg)):
+        print(t("close.auto"))
 
 
 def cmd_read(args: argparse.Namespace) -> None:

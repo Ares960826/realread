@@ -25,6 +25,8 @@ INSTITUTION_LOGIN_HINTS = (
     "institutional sign in", "institutional login", "access through your organization",
     "access through your organisation", "signing in with your organisation", "signing in with your organization",
     "via your institution", "through your library", "通过机构登录", "通过您的机构访问",
+    # Optica shows no sign-in prompt, only "Not Accessible / Your library or personal account may give you access".
+    "your library or personal account may give you access",
 )
 ACCESS_GRANTED_HINTS = ("access provided by", "access by:", "brought to you by", "access via your institution provided",
                         "you have full access")
@@ -45,8 +47,10 @@ PREVIEW_MARKERS = ("section snippets", "purchase pdf", "buy article", "rent this
 
 # Sentences an article page uses about itself; a bare "open access" may be a journal's advertising.
 OPEN_ACCESS_HINTS = (
-    "this is an open access article", "this article is open access", "this article is licensed under a creative commons",
+    "is an open access article", "this article is open access", "this article is licensed under a creative commons",
     "used under the terms of the creative commons", "distributed under the terms of the creative commons",
+    # MDPI: "This article is an open access article distributed under the terms and conditions of the Creative Commons"
+    "distributed under the terms and conditions of the creative commons",
 )
 
 # Paths that are listings, not single articles. RealRead reads articles; it does not crawl.
@@ -81,7 +85,8 @@ def is_login_page(url: str, on_publisher: bool) -> bool:
 
 
 def needs_institution_login(body_text: str) -> bool:
-    return any(x in body_text.lower() for x in INSTITUTION_LOGIN_HINTS) and not access_granted(body_text)
+    b = " ".join(body_text.lower().split())
+    return any(x in b for x in INSTITUTION_LOGIN_HINTS) and not access_granted(body_text)
 
 
 def access_granted(body_text: str) -> bool:

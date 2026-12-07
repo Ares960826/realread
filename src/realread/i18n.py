@@ -78,6 +78,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "zh": "提示：配置中比内置限额更宽松的设置不会生效：{v}",
     },
     # login / proxy
+    "close.auto": {"en": "The RealRead Chrome it had started is closed again.",
+                   "zh": "RealRead 自己打开的 Chrome 已重新关闭。"},
     "close.not_running": {"en": "The RealRead Chrome is not running.", "zh": "RealRead 的 Chrome 没有在运行。"},
     "close.busy": {"en": "A fetch is using the RealRead Chrome (process {pids}). Let it finish, or use --force.",
                    "zh": "有抓取任务正在使用 RealRead 的 Chrome（进程 {pids}）。请等它结束，或者加 --force。"},
